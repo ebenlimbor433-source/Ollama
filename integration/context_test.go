@@ -44,8 +44,6 @@ func runLongInputContext(t *testing.T) {
 		},
 		Stream: &stream,
 		Options: map[string]any{
-			"temperature": 0,
-			"seed":        123,
 			"num_ctx":     128,
 		},
 	}
@@ -109,8 +107,6 @@ func runContextExhaustion(t *testing.T) {
 		Think:  &thinkOff,
 		Stream: &stream,
 		Options: map[string]any{
-			"temperature": 0,
-			"seed":        123,
 			"num_ctx":     128,
 		},
 	}
