@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"flag"
 	"fmt"
 	"io"
@@ -52,38 +53,178 @@ type ModelInfo struct {
 	NumCtx            int64
 }
 
-const DefaultPrompt = `Please write a descriptive story about a llama named Alonso who grows up to be President of the Land of Llamas. Include details about Alonso's childhood, adolescent years, and how he grew up to be a political mover and shaker. Write the story with a sense of whimsy.`
+const (
+	DefaultPrompt = `Continue this Python cache fix.
 
-// Word list for generating prompts targeting a specific token count.
-var promptWordList = []string{
-	"the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog",
-	"a", "bright", "sunny", "day", "in", "the", "meadow", "where",
-	"flowers", "bloom", "and", "birds", "sing", "their", "morning",
-	"songs", "while", "gentle", "breeze", "carries", "sweet", "scent",
-	"of", "pine", "trees", "across", "rolling", "hills", "toward",
-	"distant", "mountains", "covered", "with", "fresh", "snow",
-	"beneath", "clear", "blue", "sky", "children", "play", "near",
-	"old", "stone", "bridge", "that", "crosses", "winding", "river",
+diff --git a/services/cache.py b/services/cache.py
+@@ -8,8 +8,14 @@ class TTLCache:
++        if key in self.items:
+`
+
+	// Tiny prompt fallback below the compact patch floor (varies by model, e.g. ~<58 for Gemma4).
+	patchPromptSliceCorpus = `def put self key value bytes now if in items old current del payload expires while limit removed return diff git services cache py class method ttl store update entry size hit miss evict lookup write read`
+
+	// Large-prompt padding used once the full continuation fits (varies by model, e.g. ~191+ for Gemma4).
+	patchPromptPadHeader = "Python cache patch benchmark context %02d.\n\n"
+
+	// Large-prompt repeated padding diff used above the full continuation floor (varies by model, e.g. ~191+ for Gemma4).
+	patchPromptPadTemplate = `diff --git a/services/%s_cache.py b/services/%s_cache.py
+index 2c4aa31..9b7e021 100644
+--- a/services/%s_cache.py
++++ b/services/%s_cache.py
+@@ -8,8 +8,14 @@ class TTLCache:
+     def put(self, key: str, value: bytes, ttl: float, now: float) -> None:
+-        self.items[key] = (value, now + ttl)
+-        self.current_bytes += len(value)
++        payload = bytes(value)
++        expires_at = now + ttl
++        if key in self.items:
++            old = self.items[key]
++            self.current_bytes -= len(old[0])
++            del self.items[key]
++        self.items[key] = (payload, expires_at)
++        self.current_bytes += len(payload)
+         while self.current_bytes > self.byte_limit:
+             _, removed = self.items.popitem(last=True)
+             self.current_bytes -= len(removed[0])
+
+`
+
+	// Full continuation kept intact for larger targets (varies by model, e.g. ~191+ for Gemma4).
+	patchPromptContinuationTemplate = `Continue the same Python cache replacement fix for the final file.
+
+diff --git a/services/%s_cache.py b/services/%s_cache.py
+index 2c4aa31..9b7e021 100644
+--- a/services/%s_cache.py
++++ b/services/%s_cache.py
+@@ -8,8 +8,14 @@ class TTLCache:
+     def put(self, key: str, value: bytes, ttl: float, now: float) -> None:
+-        self.items[key] = (value, now + ttl)
+-        self.current_bytes += len(value)
++        payload = bytes(value)
++        expires_at = now + ttl
++        if key in self.items:
+`
+
+	// Compact continuation keeps medium-short targets coherent (varies by model, e.g. ~58-190 for Gemma4).
+	patchPromptCompactTemplate = `Continue this Python cache fix.
+
+diff --git a/services/%s_cache.py b/services/%s_cache.py
+@@ -8,8 +8,14 @@ class TTLCache:
++        if key in self.items:
+`
+)
+
+var patchPadNames = []string{
+	"memory",
+	"disk",
+	"tenant",
+	"project",
+	"request",
+	"worker",
+	"session",
+}
+
+func patchPadName(index int) string {
+	n := len(patchPadNames)
+	name := patchPadNames[((index%n)+n)%n]
+	if index < 0 {
+		return fmt.Sprintf("%s_m%d", name, -index)
+	}
+	return fmt.Sprintf("%s_%d", name, index)
 }
 
 // tokensPerWord is the calibrated ratio of tokens to words for the current model.
 // Initialized with a heuristic, then updated during warmup based on actual tokenization.
 var tokensPerWord = 1.3
 
-func generatePromptForTokenCount(targetTokens int, epoch int) string {
+// generatePromptForTokenCount builds a Python patch-continuation prompt near
+// targetTokens. The continuation body stays at the end; prompt sizing trims or
+// extends only front padding. Targets below the compact patch floor use a
+// moving slice from a normalized Python/diff vocabulary instead.
+func generatePromptForTokenCount(targetTokens int, variation int) string {
 	targetWords := int(float64(targetTokens) / tokensPerWord)
 	if targetWords < 1 {
 		targetWords = 1
 	}
 
-	// Vary the starting offset by epoch to defeat KV cache prefix matching
-	offset := epoch * 7 // stride by a prime to get good distribution
-	n := len(promptWordList)
-	words := make([]string, targetWords)
-	for i := range words {
-		words[i] = promptWordList[((i+offset)%n+n)%n]
+	if targetWords < minPatchPromptWords() {
+		return rawPatchPromptSlice(variation, targetWords)
 	}
-	return strings.Join(words, " ")
+
+	continuation := rawPatchPromptContinuation(variation)
+	if targetWords < len(strings.Fields(continuation)) {
+		continuation = rawPatchPromptCompact(variation)
+	}
+	continuationWords := strings.Fields(continuation)
+
+	padWords := targetWords - len(continuationWords)
+	pad := rawPatchPromptPad(variation, padWords)
+	words := strings.Fields(pad)
+	if len(words) > padWords {
+		words = words[len(words)-padWords:]
+	}
+	if len(words) == 0 {
+		return continuation
+	}
+	return strings.Join(words, " ") + "\n\n" + continuation
+}
+
+func minPatchPromptWords() int {
+	return len(strings.Fields(rawPatchPromptCompact(0)))
+}
+
+func rawPatchPromptSlice(variation int, targetWords int) string {
+	words := strings.Fields(patchPromptSliceCorpus)
+	if targetWords >= len(words) {
+		return strings.Join(words, " ")
+	}
+
+	maxStart := len(words) - targetWords + 1
+	start := ((variation % maxStart) + maxStart) % maxStart
+	return strings.Join(words[start:start+targetWords], " ")
+}
+
+func buildUniqueGenerateRequest(model string, fOpt flagOptions, imgData api.ImageData, variation int, seenPrompts map[string]struct{}) (*api.GenerateRequest, error) {
+	const maxAttempts = 1024
+
+	if *fOpt.promptTokens == 0 || seenPrompts == nil {
+		return buildGenerateRequest(model, fOpt, imgData, variation), nil
+	}
+
+	for attempt := range maxAttempts {
+		req := buildGenerateRequest(model, fOpt, imgData, variation+attempt)
+		if _, ok := seenPrompts[req.Prompt]; !ok {
+			seenPrompts[req.Prompt] = struct{}{}
+			return req, nil
+		}
+	}
+
+	return nil, fmt.Errorf("could not generate a unique prompt for --prompt-tokens=%d after %d attempts", *fOpt.promptTokens, maxAttempts)
+}
+
+func rawPatchPromptPad(variation int, targetWords int) string {
+	var prompt strings.Builder
+	header := fmt.Sprintf(patchPromptPadHeader, variation)
+	prompt.WriteString(header)
+	wordCount := len(strings.Fields(header))
+	for i := 0; wordCount < targetWords; i++ {
+		name := patchPadName(i + variation)
+		hunk := fmt.Sprintf(patchPromptPadTemplate, name, name, name, name)
+		prompt.WriteString(hunk)
+		wordCount += len(strings.Fields(hunk))
+	}
+	return prompt.String()
+}
+
+func rawPatchPromptContinuation(variation int) string {
+	name := patchPadName(variation + 3)
+	return fmt.Sprintf(patchPromptContinuationTemplate, name, name, name, name)
+}
+
+func rawPatchPromptCompact(variation int) string {
+	name := patchPadName(variation + 3)
+	return fmt.Sprintf(patchPromptCompactTemplate, name, name)
 }
 
 // calibratePromptTokens adjusts tokensPerWord based on actual tokenization from a warmup run.
@@ -119,9 +260,13 @@ func buildGenerateRequest(model string, fOpt flagOptions, imgData api.ImageData,
 	prompt := *fOpt.prompt
 	if *fOpt.promptTokens > 0 {
 		prompt = generatePromptForTokenCount(*fOpt.promptTokens, epoch)
+	} else if prompt == "" {
+		prompt = DefaultPrompt
 	} else {
-		// Vary the prompt per epoch to defeat KV cache prefix matching
-		prompt = fmt.Sprintf("[%d] %s", epoch, prompt)
+		prompt = strings.TrimSpace(prompt)
+	}
+	if *fOpt.promptTokens == 0 {
+		prompt = fmt.Sprintf("%s [%d] %s", rand.Text(), epoch, prompt)
 	}
 
 	req := &api.GenerateRequest{
@@ -301,6 +446,8 @@ func BenchmarkModel(fOpt flagOptions) error {
 	}
 
 	for _, model := range models {
+		seenPrompts := map[string]struct{}{}
+
 		// Fetch model info
 		infoCtx, infoCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		info := fetchModelInfo(infoCtx, client, model)
@@ -308,7 +455,11 @@ func BenchmarkModel(fOpt flagOptions) error {
 
 		// Warmup phase (uses negative epoch numbers to avoid colliding with timed epochs)
 		for i := range *fOpt.warmup {
-			req := buildGenerateRequest(model, fOpt, imgData, -(i + 1))
+			req, buildErr := buildUniqueGenerateRequest(model, fOpt, imgData, -(i + 1), seenPrompts)
+			if buildErr != nil {
+				fmt.Fprintf(os.Stderr, "WARNING: Warmup %d/%d for %s skipped: %v\n", i+1, *fOpt.warmup, model, buildErr)
+				continue
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
 
 			var warmupMetrics *api.Metrics
@@ -328,9 +479,7 @@ func BenchmarkModel(fOpt flagOptions) error {
 				}
 				// Calibrate prompt token count on last warmup run
 				if i == *fOpt.warmup-1 && *fOpt.promptTokens > 0 && warmupMetrics != nil {
-					prompt := generatePromptForTokenCount(*fOpt.promptTokens, -(i + 1))
-					wordCount := len(strings.Fields(prompt))
-					calibratePromptTokens(*fOpt.promptTokens, warmupMetrics.PromptEvalCount, wordCount)
+					calibratePromptTokens(*fOpt.promptTokens, warmupMetrics.PromptEvalCount, len(strings.Fields(req.Prompt)))
 				}
 			}
 		}
@@ -362,7 +511,12 @@ func BenchmarkModel(fOpt flagOptions) error {
 				ttft = 0
 				var ttftOnce sync.Once
 
-				req := buildGenerateRequest(model, fOpt, imgData, epoch+attempt*1000)
+				req, buildErr := buildUniqueGenerateRequest(model, fOpt, imgData, epoch+attempt*1000, seenPrompts)
+				if buildErr != nil {
+					err = buildErr
+					fmt.Fprintf(os.Stderr, "ERROR: Couldn't generate unique prompt for model '%s': %v\n", model, buildErr)
+					break
+				}
 				requestStart := time.Now()
 
 				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)

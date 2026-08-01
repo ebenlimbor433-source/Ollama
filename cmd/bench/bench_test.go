@@ -750,9 +750,10 @@ func TestBenchmarkModel_PromptTokens(t *testing.T) {
 		t.Errorf("Expected generated prompt with ~76 words, got %d words", wordCount)
 	}
 
-	// Prompt should not be the default prompt
-	if receivedPrompt == DefaultPrompt {
-		t.Error("Expected generated prompt, but got default prompt")
+	for _, want := range []string{"services/", "TTLCache", "if key in self.items:"} {
+		if !strings.Contains(receivedPrompt, want) {
+			t.Errorf("generated prompt missing %q:\n%s", want, receivedPrompt)
+		}
 	}
 }
 
@@ -1104,13 +1105,50 @@ func TestGeneratePromptForTokenCount(t *testing.T) {
 	if wordCount < 50 || wordCount > 100 {
 		t.Errorf("Expected ~76 words, got %d", wordCount)
 	}
+	if !strings.Contains(prompt, "if key in self.items:") {
+		t.Errorf("generated prompt should end with the Python continuation point:\n%s", prompt)
+	}
 }
 
 func TestGeneratePromptForTokenCount_Small(t *testing.T) {
 	prompt := generatePromptForTokenCount(1, 0)
 	wordCount := len(strings.Fields(prompt))
 	if wordCount != 1 {
-		t.Errorf("Expected 1 word, got %d", wordCount)
+		t.Errorf("Expected 1 generated prompt word, got %d:\n%s", wordCount, prompt)
+	}
+	if prompt != "def" {
+		t.Errorf("Expected Python-adjacent tiny prompt, got %q", prompt)
+	}
+}
+
+func TestGeneratePromptForTokenCount_SmallVariesWithoutRepeats(t *testing.T) {
+	seen := map[string]struct{}{}
+	for epoch := range 12 {
+		prompt := generatePromptForTokenCount(1, epoch)
+		if wordCount := len(strings.Fields(prompt)); wordCount != 1 {
+			t.Fatalf("Expected 1 generated prompt word, got %d:\n%s", wordCount, prompt)
+		}
+		if _, ok := seen[prompt]; ok {
+			t.Fatalf("Expected unique tiny prompt for epoch %d, got duplicate %q", epoch, prompt)
+		}
+		seen[prompt] = struct{}{}
+	}
+}
+
+func TestGeneratePromptForTokenCount_UsesCompactPatchWhenItFits(t *testing.T) {
+	oldTokensPerWord := tokensPerWord
+	tokensPerWord = 1
+	defer func() {
+		tokensPerWord = oldTokensPerWord
+	}()
+
+	targetWords := len(strings.Fields(rawPatchPromptCompact(0)))
+	prompt := generatePromptForTokenCount(targetWords, 0)
+	if wordCount := len(strings.Fields(prompt)); wordCount != targetWords {
+		t.Errorf("Expected compact patch prompt with %d words, got %d:\n%s", targetWords, wordCount, prompt)
+	}
+	if !strings.Contains(prompt, "if key in self.items:") {
+		t.Errorf("compact generated prompt missing Python continuation point:\n%s", prompt)
 	}
 }
 
@@ -1132,6 +1170,18 @@ func TestGeneratePromptForTokenCount_VariesByEpoch(t *testing.T) {
 	}
 }
 
+func TestGeneratePromptForTokenCount_LargePromptVaryPastPadNameCycle(t *testing.T) {
+	p0 := generatePromptForTokenCount(10240, 0)
+	p7 := generatePromptForTokenCount(10240, 7)
+
+	if p0 == p7 {
+		t.Fatal("Expected large generated prompts to stay unique past the pad-name cycle")
+	}
+	if !strings.Contains(p0, "if key in self.items:") || !strings.Contains(p7, "if key in self.items:") {
+		t.Fatalf("Expected large generated prompts to keep the Python continuation point")
+	}
+}
+
 func TestBuildGenerateRequest(t *testing.T) {
 	fOpt := createTestFlagOptions()
 	req := buildGenerateRequest("test-model", fOpt, nil, 0)
@@ -1147,6 +1197,22 @@ func TestBuildGenerateRequest(t *testing.T) {
 	}
 }
 
+func TestBuildGenerateRequest_DefaultPromptUsesPythonPatch(t *testing.T) {
+	fOpt := createTestFlagOptions()
+	prompt := ""
+	fOpt.prompt = &prompt
+
+	req := buildGenerateRequest("test-model", fOpt, nil, 0)
+	for _, want := range []string{"Continue this Python cache fix", "diff --git a/services/cache.py", "TTLCache"} {
+		if !strings.Contains(req.Prompt, want) {
+			t.Errorf("default prompt missing %q:\n%s", want, req.Prompt)
+		}
+	}
+	if !strings.HasSuffix(req.Prompt, "if key in self.items:\n") {
+		t.Errorf("default prompt does not end at the intended continuation point:\n%s", req.Prompt)
+	}
+}
+
 func TestBuildGenerateRequest_WithPromptTokens(t *testing.T) {
 	fOpt := createTestFlagOptions()
 	promptTokens := 200
@@ -1157,10 +1223,75 @@ func TestBuildGenerateRequest_WithPromptTokens(t *testing.T) {
 	if strings.Contains(req.Prompt, "test prompt") {
 		t.Error("Expected generated prompt when promptTokens is set")
 	}
+	if !strings.Contains(req.Prompt, "if key in self.items:") {
+		t.Errorf("generated prompt missing Python continuation point:\n%s", req.Prompt)
+	}
 
 	wordCount := len(strings.Fields(req.Prompt))
 	if wordCount < 100 || wordCount > 200 {
 		t.Errorf("Expected ~153 words for 200 tokens, got %d", wordCount)
+	}
+}
+
+func TestBuildGenerateRequest_WithTinyPromptTokens(t *testing.T) {
+	fOpt := createTestFlagOptions()
+	promptTokens := 1
+	maxTokens := 64
+	fOpt.promptTokens = &promptTokens
+	fOpt.maxTokens = &maxTokens
+
+	req := buildGenerateRequest("test-model", fOpt, nil, 0)
+	if strings.Contains(req.Prompt, "test prompt") {
+		t.Error("Expected generated prompt when promptTokens is set")
+	}
+	if strings.Contains(req.Prompt, "] ") {
+		t.Fatalf("prompt-token mode should not add an external cache-busting prefix:\n%s", req.Prompt)
+	}
+
+	if wordCount := len(strings.Fields(req.Prompt)); wordCount != 1 {
+		t.Errorf("Expected 1 generated prompt word, got %d:\n%s", wordCount, req.Prompt)
+	}
+	if req.Options["num_predict"] != maxTokens {
+		t.Errorf("Expected num_predict %d, got %v", maxTokens, req.Options["num_predict"])
+	}
+}
+
+func TestBuildUniqueGenerateRequest_AvoidsRepeatedPromptTokens(t *testing.T) {
+	fOpt := createTestFlagOptions()
+	promptTokens := 1
+	fOpt.promptTokens = &promptTokens
+
+	seenPrompts := map[string]struct{}{}
+	req0, err := buildUniqueGenerateRequest("test-model", fOpt, nil, 0, seenPrompts)
+	if err != nil {
+		t.Fatalf("buildUniqueGenerateRequest failed: %v", err)
+	}
+	req1, err := buildUniqueGenerateRequest("test-model", fOpt, nil, 0, seenPrompts)
+	if err != nil {
+		t.Fatalf("buildUniqueGenerateRequest failed: %v", err)
+	}
+
+	if req0.Prompt == req1.Prompt {
+		t.Fatalf("Expected repeated prompt-token variation to advance:\n%s", req0.Prompt)
+	}
+	if len(strings.Fields(req0.Prompt)) != 1 || len(strings.Fields(req1.Prompt)) != 1 {
+		t.Fatalf("Expected unique tiny prompts to preserve target size:\n%s\n%s", req0.Prompt, req1.Prompt)
+	}
+}
+
+func TestBuildGenerateRequest_WithTinyCustomPrompt(t *testing.T) {
+	fOpt := createTestFlagOptions()
+	prompt := "1"
+	maxTokens := 64
+	fOpt.prompt = &prompt
+	fOpt.maxTokens = &maxTokens
+
+	req := buildGenerateRequest("test-model", fOpt, nil, 0)
+	if !strings.HasSuffix(req.Prompt, "1") {
+		t.Errorf("cache-busting prefix should preserve custom tiny prompt body:\n%s", req.Prompt)
+	}
+	if req.Options["num_predict"] != maxTokens {
+		t.Errorf("Expected num_predict %d, got %v", maxTokens, req.Options["num_predict"])
 	}
 }
 
@@ -1182,6 +1313,20 @@ func TestBuildGenerateRequest_VariesByEpoch(t *testing.T) {
 
 	if req0.Prompt == req1.Prompt {
 		t.Error("Expected different prompts for different epochs")
+	}
+}
+
+func TestBuildGenerateRequest_BustsCacheForSameEpoch(t *testing.T) {
+	fOpt := createTestFlagOptions()
+
+	req0 := buildGenerateRequest("test-model", fOpt, nil, 0)
+	req1 := buildGenerateRequest("test-model", fOpt, nil, 0)
+
+	if req0.Prompt == req1.Prompt {
+		t.Error("Expected different cache-busting prefixes for repeated requests")
+	}
+	if !strings.HasSuffix(req0.Prompt, "test prompt") || !strings.HasSuffix(req1.Prompt, "test prompt") {
+		t.Fatalf("cache busting should preserve the custom prompt body:\n%s\n%s", req0.Prompt, req1.Prompt)
 	}
 }
 
